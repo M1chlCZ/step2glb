@@ -164,6 +164,7 @@ test("mapping validation accepts only the bounded semantic-role contract", () =>
     semantic_role: "body",
     material_field_key: "body_color",
     surface_finish: "fuzzy",
+    texture_path: null,
   });
   assert.throws(
     () => normalizeMappings([{ occurrence_id: "occ-a", semantic_role: "wheel" }], occurrenceIDs),

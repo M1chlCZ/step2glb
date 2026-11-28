@@ -35,6 +35,7 @@ Commands:
 Options:
   --mapping <file>                    Mapping file for one build
   --mapping-dir <dir>                 Mapping files (<basename>.json) for batch
+  --texture-dir <dir>                 Directory for the texture paths in a mapping
   --recursive                         Walk directories in batch
   --preset <name>                     Build settings bundle: web or high
   --linear-deflection <ratio>         Tessellation deflection as a bounding-box ratio
@@ -141,12 +142,19 @@ function buildOptions(values) {
   if (values.preset !== undefined && !Object.hasOwn(PRESETS, values.preset)) {
     throw new UsageError(`unknown preset: ${values.preset}`);
   }
-  return resolveBuildOptions(values.preset, {
+  const options = resolveBuildOptions(values.preset, {
     linearDeflection: positiveNumber("--linear-deflection", values["linear-deflection"]),
     angularDeflection: positiveNumber("--angular-deflection", values["angular-deflection"]),
     quantizePosition: quantizationBits("--quantize-position", values["quantize-position"]),
     quantizeNormal: quantizationBits("--quantize-normal", values["quantize-normal"]),
   });
+  if (values["texture-dir"] !== undefined) {
+    if (!isDirectory(values["texture-dir"])) {
+      throw new UsageError(`--texture-dir is not a directory: ${values["texture-dir"]}`);
+    }
+    options.textureDir = values["texture-dir"];
+  }
+  return options;
 }
 
 function progressLine(index, total, source, stage) {
@@ -158,6 +166,9 @@ async function convertOne(input, outputPath, mappingPath, options, report) {
   const bytes = readFileSync(input);
   const source = await inspectSource(bytes, sha256(bytes), options);
   const mappings = mappingPath === null ? [] : JSON.parse(readFileSync(mappingPath, "utf8"));
+  if (mappings.some((mapping) => mapping?.texture_path) && !options.textureDir) {
+    throw new UsageError("a mapping sets texture_path; pass --texture-dir");
+  }
   report("building");
   const output = await buildSource(source, mappings, options);
   report(`writing ${outputPath}`);
@@ -285,6 +296,7 @@ async function main() {
         "out-dir": { type: "string" },
         mapping: { type: "string" },
         "mapping-dir": { type: "string" },
+        "texture-dir": { type: "string" },
         recursive: { type: "boolean" },
         preset: { type: "string" },
         progress: { type: "boolean" },

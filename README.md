@@ -7,6 +7,7 @@ Convert STEP CAD files to GLB for the web. The output is deterministic.
 - Reads STEP assemblies and writes Draco-compressed GLB files.
 - Gives every occurrence a stable ID. A name change does not change the ID.
 - Records the semantic role and the material field for each part.
+- Embeds a base color texture per part and generates box projected UVs.
 - Enforces limits on depth, occurrences, triangles, vertices, and bytes.
 - Reads native GLB assemblies and re-exports them with the same metadata.
 - Converts many sources in one batch run with a JSON summary.
@@ -53,10 +54,14 @@ A mapping file is a JSON array:
     "display_name": "Body",
     "semantic_role": "body",
     "material_field_key": "body_color",
-    "surface_finish": "smooth"
+    "surface_finish": "smooth",
+    "texture_path": "textures/oak.png"
   }
 ]
 ```
+
+`texture_path` is optional and relative to `--texture-dir`. See
+[Textures](#textures).
 
 Apply a preset and override one setting:
 
@@ -118,6 +123,28 @@ sources; native GLB sources are re-exported with their existing compression.
 
 step2glb requests meters from the STEP reader. The manifest states the unit as `m`. The GLB file also uses meters.
 
+## Textures
+
+A mapping can point at a base color texture. The file is read from the
+directory given by `--texture-dir` and embedded in the GLB, so the result stays
+a single self-contained file.
+
+```
+step2glb build model.step --out model.glb --mapping mapping.json --texture-dir textures
+```
+
+Only PNG, JPEG and WebP are accepted, up to 8 MiB per image. A path must be
+relative and must stay inside the texture directory. STEP meshes carry no UV
+coordinates, so step2glb generates box projected coordinates from the part
+bounds; an existing `TEXCOORD_0` attribute is kept. Occurrences that share a
+texture file share one embedded image.
+
+From the library, pass `textureDir` in the build options:
+
+```js
+const output = await buildSource(source, mappings, { textureDir: "textures" });
+```
+
 ## Limits
 
 | Item | Limit |
@@ -128,6 +155,7 @@ step2glb requests meters from the STEP reader. The manifest states the unit as `
 | Vertices | 2000000 |
 | Output file | 16 MiB |
 | Manifest | 2 MiB |
+| Texture image | 8 MiB |
 
 ## GLB metadata
 

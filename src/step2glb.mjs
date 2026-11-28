@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { Logger, NodeIO } from "@gltf-transform/core";
 import { ALL_EXTENSIONS } from "@gltf-transform/extensions";
 import { draco } from "@gltf-transform/functions";
@@ -16,6 +18,7 @@ export const LIMITS = Object.freeze({
   maxVertices: MAX_VERTICES,
   maxOutputBytes: 16 << 20,
   maxManifestBytes: 2 << 20,
+  maxTextureBytes: 8 << 20,
 });
 
 export const DEFAULT_QUANTIZATION = Object.freeze({
@@ -67,7 +70,18 @@ export const SURFACE_FINISHES = Object.freeze(["inherit", "fuzzy", "smooth"]);
 
 const identity = Object.freeze([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
-const dracoEncoderPromise = draco3d.createEncoderModule({});
+let dracoEncoderPromise;
+let dracoDecoderPromise;
+
+function dracoEncoder() {
+  dracoEncoderPromise ??= draco3d.createEncoderModule({});
+  return dracoEncoderPromise;
+}
+
+function dracoDecoder() {
+  dracoDecoderPromise ??= draco3d.createDecoderModule({});
+  return dracoDecoderPromise;
+}
 
 let occtPromise;
 
@@ -239,7 +253,7 @@ export function normalizeMappings(mappings, occurrenceIDs) {
   const normalized = new Map();
   for (const mapping of mappings) {
     if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) throw new Error("invalid mapping");
-    const allowed = new Set(["occurrence_id", "display_name", "semantic_role", "material_field_key", "surface_finish"]);
+    const allowed = new Set(["occurrence_id", "display_name", "semantic_role", "material_field_key", "surface_finish", "texture_path"]);
     for (const key of Object.keys(mapping)) if (!allowed.has(key)) throw new Error(`unknown mapping field: ${key}`);
     if (typeof mapping.occurrence_id !== "string" || !occurrenceIDs.has(mapping.occurrence_id)) {
       throw new Error("unknown occurrence in mapping");
@@ -257,12 +271,23 @@ export function normalizeMappings(mappings, occurrenceIDs) {
     }
     const surfaceFinish = mapping.surface_finish ?? "inherit";
     if (!SURFACE_FINISHES.includes(surfaceFinish)) throw new Error("invalid surface finish");
+    const texturePath = mapping.texture_path ?? null;
+    if (texturePath !== null) {
+      if (typeof texturePath !== "string" || !texturePath || texturePath.length > 256) {
+        throw new Error("invalid texture path");
+      }
+      if (isAbsolute(texturePath) || texturePath.includes("\\") || texturePath.split("/").includes("..")) {
+        throw new Error("texture path must be relative to the texture directory");
+      }
+      if (!/\.(png|jpe?g|webp)$/i.test(texturePath)) throw new Error("unsupported texture format");
+    }
     normalized.set(mapping.occurrence_id, {
       occurrence_id: mapping.occurrence_id,
       display_name: displayName,
       semantic_role: role,
       material_field_key: materialKey,
       surface_finish: surfaceFinish,
+      texture_path: texturePath,
     });
   }
   return normalized;
@@ -379,7 +404,7 @@ export function exportGLB(scene, options = {}) {
 }
 
 export async function compressGLB(bytes, options = {}) {
-  const encoder = await dracoEncoderPromise;
+  const encoder = await dracoEncoder();
   const io = new NodeIO()
     .registerExtensions(ALL_EXTENSIONS)
     .registerDependencies({ "draco3d.encoder": encoder });
@@ -390,6 +415,129 @@ export async function compressGLB(bytes, options = {}) {
     quantizeNormal: options.quantizeNormal ?? DEFAULT_QUANTIZATION.quantizeNormal,
   }));
   return Buffer.from(await io.writeBinary(document));
+}
+
+const TEXTURE_SIGNATURES = Object.freeze([
+  { mimeType: "image/png", matches: (bytes) => bytes.length > 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 },
+  { mimeType: "image/jpeg", matches: (bytes) => bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff },
+  { mimeType: "image/webp", matches: (bytes) => bytes.length > 12 && bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP" },
+]);
+
+/**
+ * Detects the MIME type of an embedded texture from its signature. Only PNG,
+ * JPEG and WebP are accepted; anything else throws.
+ */
+export function textureMimeType(bytes) {
+  for (const signature of TEXTURE_SIGNATURES) {
+    if (signature.matches(bytes)) return signature.mimeType;
+  }
+  throw new Error("unsupported texture image; use PNG, JPEG or WebP");
+}
+
+function textureFile(textureDir, texturePath) {
+  const directory = resolve(textureDir);
+  const path = resolve(directory, texturePath);
+  const relativePath = relative(directory, path);
+  if (!relativePath || relativePath.startsWith(`..${sep}`) || relativePath === ".." || isAbsolute(relativePath)) {
+    throw new Error("texture path must stay inside the texture directory");
+  }
+  let bytes;
+  try {
+    bytes = readFileSync(path);
+  } catch {
+    throw new Error(`texture not found: ${texturePath}`);
+  }
+  if (bytes.length === 0 || bytes.length > LIMITS.maxTextureBytes) throw new Error("texture size limit exceeded");
+  return { bytes: new Uint8Array(bytes), mimeType: textureMimeType(bytes) };
+}
+
+function boxTextureCoordinates(document, primitive) {
+  if (primitive.getAttribute("TEXCOORD_0")) return;
+  const position = primitive.getAttribute("POSITION");
+  if (!position) return;
+  const array = position.getArray();
+  const count = position.getCount();
+  const minimum = [Infinity, Infinity, Infinity];
+  const maximum = [-Infinity, -Infinity, -Infinity];
+  for (let index = 0; index < count; index += 1) {
+    for (let axis = 0; axis < 3; axis += 1) {
+      const value = array[index * 3 + axis];
+      if (value < minimum[axis]) minimum[axis] = value;
+      if (value > maximum[axis]) maximum[axis] = value;
+    }
+  }
+  const size = maximum.map((value, axis) => value - minimum[axis] || 1);
+  const coordinates = new Float32Array(count * 2);
+  const indices = primitive.getIndices()?.getArray();
+  const triangles = indices ? indices.length / 3 : Math.floor(count / 3);
+  for (let triangle = 0; triangle < triangles; triangle += 1) {
+    const vertices = indices
+      ? [indices[triangle * 3], indices[triangle * 3 + 1], indices[triangle * 3 + 2]]
+      : [triangle * 3, triangle * 3 + 1, triangle * 3 + 2];
+    const [a, b, c] = vertices.map((vertex) => [array[vertex * 3], array[vertex * 3 + 1], array[vertex * 3 + 2]]);
+    const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const normal = [
+      Math.abs(ab[1] * ac[2] - ab[2] * ac[1]),
+      Math.abs(ab[2] * ac[0] - ab[0] * ac[2]),
+      Math.abs(ab[0] * ac[1] - ab[1] * ac[0]),
+    ];
+    const axis = normal.indexOf(Math.max(...normal));
+    const [uAxis, vAxis] = axis === 0 ? [2, 1] : axis === 1 ? [0, 2] : [0, 1];
+    for (const vertex of vertices) {
+      coordinates[vertex * 2] = (array[vertex * 3 + uAxis] - minimum[uAxis]) / size[uAxis];
+      coordinates[vertex * 2 + 1] = (array[vertex * 3 + vAxis] - minimum[vAxis]) / size[vAxis];
+    }
+  }
+  primitive.setAttribute(
+    "TEXCOORD_0",
+    document.createAccessor("TEXCOORD_0").setType("VEC2").setArray(coordinates),
+  );
+}
+
+/**
+ * Embeds one base color texture per mapped occurrence and generates box
+ * projected texture coordinates when the primitive has none. Texture files
+ * are read from `options.textureDir` and stay inside it.
+ */
+export async function embedTextures(bytes, mappings, options = {}) {
+  const textured = [...mappings.values()].filter((mapping) => mapping.texture_path);
+  if (textured.length === 0) return bytes;
+  if (!options.textureDir) throw new Error("textureDir is required when a mapping has a texture path");
+  const io = new NodeIO().registerExtensions(ALL_EXTENSIONS).registerDependencies({
+    "draco3d.decoder": await dracoDecoder(),
+    "draco3d.encoder": await dracoEncoder(),
+  });
+  const document = await io.readBinary(new Uint8Array(bytes));
+  document.setLogger(new Logger(Logger.Verbosity.SILENT));
+  const textures = new Map();
+  for (const mapping of textured) {
+    let texture = textures.get(mapping.texture_path);
+    if (!texture) {
+      const file = textureFile(options.textureDir, mapping.texture_path);
+      texture = document.createTexture(mapping.texture_path).setImage(file.bytes).setMimeType(file.mimeType);
+      textures.set(mapping.texture_path, texture);
+    }
+    applyTexture(document, mapping.occurrence_id, texture);
+  }
+  return Buffer.from(await io.writeBinary(document));
+}
+
+function applyTexture(document, occurrenceID, texture) {
+  let applied = false;
+  for (const node of document.getRoot().listNodes()) {
+    if (node.getExtras().step2glb_occurrence_id !== occurrenceID) continue;
+    const mesh = node.getMesh();
+    if (!mesh) continue;
+    for (const primitive of mesh.listPrimitives()) {
+      const material = primitive.getMaterial()?.clone() ?? document.createMaterial(`${occurrenceID}-texture`);
+      material.setBaseColorTexture(texture).setBaseColorFactor([1, 1, 1, 1]);
+      primitive.setMaterial(material);
+      boxTextureCoordinates(document, primitive);
+      applied = true;
+    }
+  }
+  if (!applied) throw new Error(`no mesh for occurrence: ${occurrenceID}`);
 }
 
 export function assertGLB(bytes) {
@@ -460,8 +608,8 @@ export async function importNativeAssembly(bytes, hash) {
   const json = JSON.parse(bytes.toString("utf8", 20, 20 + bytes.readUInt32LE(12)));
   validateNativeDocument(json);
   const io = new NodeIO().registerExtensions(ALL_EXTENSIONS).registerDependencies({
-    "draco3d.decoder": await draco3d.createDecoderModule({}),
-    "draco3d.encoder": await draco3d.createEncoderModule({}),
+    "draco3d.decoder": await dracoDecoder(),
+    "draco3d.encoder": await dracoEncoder(),
   });
   const document = await io.readBinary(bytes);
   const rootID = stableID("occ", "native-root");
@@ -551,9 +699,12 @@ export async function buildSource(source, mappings = [], options = {}) {
     mappings,
     new Set(source.inspection.occurrences.map((occurrence) => occurrence.id)),
   );
-  const bytes = source.native
+  let bytes = source.native
     ? await source.native.build(normalized)
     : await exportGLB(sceneFor(source.imported, source.inspection, normalized), options);
+  if ([...normalized.values()].some((mapping) => mapping.texture_path)) {
+    bytes = await embedTextures(bytes, normalized, options);
+  }
   assertGLB(bytes);
   return bytes;
 }
