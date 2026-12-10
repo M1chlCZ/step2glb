@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import {
@@ -7,6 +10,8 @@ import {
   LIMITS,
   MAX_VERTICES,
   PRESETS,
+  buildManifest,
+  checkMapping,
   exportGLB,
   importNativeAssembly,
   inspectImport,
@@ -16,6 +21,11 @@ import {
 } from "../src/step2glb.mjs";
 
 const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
 
 function triangleMesh(name, x = 0) {
   return {
@@ -407,4 +417,145 @@ test("export options control Draco quantization and remain deterministic", async
   assert.deepEqual(web, again);
   assert.notDeepEqual(web, defaults);
   assert.notDeepEqual(partial, defaults);
+});
+
+test("checkMapping accepts a valid mapping and warns when occurrence ids are unverified", () => {
+  const report = checkMapping([{
+    occurrence_id: "occ_a",
+    display_name: "Main body",
+    semantic_role: "body",
+    material_field_key: "body_color",
+    surface_finish: "smooth",
+  }]);
+  assert.equal(report.valid, true);
+  assert.deepEqual(report.errors, []);
+  assert.equal(report.warnings.length, 1);
+  assert.match(report.warnings[0], /occurrence ids/);
+
+  const verified = checkMapping([{ occurrence_id: "occ_a", semantic_role: "body" }], { occurrenceIDs: ["occ_a"] });
+  assert.deepEqual(verified, { valid: true, errors: [], warnings: [] });
+  assert.deepEqual(checkMapping([], { occurrenceIDs: ["occ_a"] }), { valid: true, errors: [], warnings: [] });
+});
+
+test("checkMapping reports duplicate, unknown and malformed occurrence ids", () => {
+  const duplicate = checkMapping([
+    { occurrence_id: "occ_a", semantic_role: "body" },
+    { occurrence_id: "occ_a", semantic_role: "lid" },
+  ], { occurrenceIDs: ["occ_a"] });
+  assert.equal(duplicate.valid, false);
+  assert.equal(duplicate.errors.length, 1);
+  assert.match(duplicate.errors[0], /duplicate occurrence mapping: occ_a/);
+
+  const unknown = checkMapping([{ occurrence_id: "occ_b" }], { occurrenceIDs: new Set(["occ_a"]) });
+  assert.equal(unknown.valid, false);
+  assert.match(unknown.errors[0], /unknown occurrence in mapping: occ_b/);
+
+  for (const entry of [{ occurrence_id: "" }, { occurrence_id: 7 }, { semantic_role: "body" }]) {
+    const malformed = checkMapping([entry], { occurrenceIDs: ["occ_a"] });
+    assert.equal(malformed.valid, false);
+    assert.match(malformed.errors[0], /invalid occurrence id/);
+  }
+});
+
+test("checkMapping collects a field error for every entry", () => {
+  const report = checkMapping([
+    { occurrence_id: "occ_a", semantic_role: "wheel" },
+    { occurrence_id: "occ_b", surface_finish: "velvet", unexpected: true },
+  ], { occurrenceIDs: ["occ_a", "occ_b"] });
+  assert.equal(report.valid, false);
+  assert.deepEqual(report.warnings, []);
+  assert.equal(report.errors.length, 3);
+  assert.match(report.errors[0], /semantic role/);
+  assert.match(report.errors[1], /unknown mapping field: unexpected/);
+  assert.match(report.errors[2], /surface finish/);
+
+  assert.deepEqual(checkMapping({ occurrence_id: "occ_a" }, { occurrenceIDs: ["occ_a"] }), {
+    valid: false,
+    errors: ["mapping must be an array"],
+    warnings: [],
+  });
+  const tooMany = checkMapping(
+    Array.from({ length: LIMITS.maxOccurrences + 1 }, () => ({ occurrence_id: "occ_a" })),
+    { occurrenceIDs: ["occ_a"] },
+  );
+  assert.equal(tooMany.valid, false);
+  assert.equal(tooMany.errors.length, 1);
+  assert.match(tooMany.errors[0], /invalid mapping count/);
+});
+
+test("checkMapping verifies texture files without building", () => {
+  const directory = mkdtempSync(join(tmpdir(), "step2glb-check-"));
+  writeFileSync(join(directory, "wood.png"), PNG);
+  writeFileSync(join(directory, "notes.png"), "not an image");
+  writeFileSync(join(directory, "huge.png"), Buffer.alloc((LIMITS.maxTextureBytes + 1), 0x89));
+
+  const valid = checkMapping([
+    { occurrence_id: "occ_a", texture_path: "wood.png" },
+    { occurrence_id: "occ_b", texture_path: "wood.png" },
+  ], { occurrenceIDs: ["occ_a", "occ_b"], textureDir: directory });
+  assert.deepEqual(valid, { valid: true, errors: [], warnings: [] });
+
+  const missing = checkMapping([{ occurrence_id: "occ_a", texture_path: "missing.png" }], {
+    occurrenceIDs: ["occ_a"],
+    textureDir: directory,
+  });
+  assert.equal(missing.valid, false);
+  assert.match(missing.errors[0], /texture not found: missing\.png/);
+
+  const unsupported = checkMapping([{ occurrence_id: "occ_a", texture_path: "notes.png" }], {
+    occurrenceIDs: ["occ_a"],
+    textureDir: directory,
+  });
+  assert.equal(unsupported.valid, false);
+  assert.match(unsupported.errors[0], /notes\.png: unsupported texture image/);
+
+  const oversized = checkMapping([{ occurrence_id: "occ_a", texture_path: "huge.png" }], {
+    occurrenceIDs: ["occ_a"],
+    textureDir: directory,
+  });
+  assert.equal(oversized.valid, false);
+  assert.match(oversized.errors[0], /huge\.png: texture size limit exceeded/);
+
+  const unsafe = checkMapping([{ occurrence_id: "occ_a", texture_path: "../secret.png" }], {
+    occurrenceIDs: ["occ_a"],
+    textureDir: directory,
+  });
+  assert.equal(unsafe.valid, false);
+  assert.match(unsafe.errors[0], /texture directory/);
+
+  const unverified = checkMapping([{ occurrence_id: "occ_a", texture_path: "wood.png" }], {
+    occurrenceIDs: ["occ_a"],
+  });
+  assert.equal(unverified.valid, true);
+  assert.deepEqual(unverified.errors, []);
+  assert.equal(unverified.warnings.length, 1);
+  assert.match(unverified.warnings[0], /texture not verified/);
+});
+
+test("buildManifest summarizes a built GLB", async () => {
+  const imported = {
+    success: true,
+    root: { name: "Assembly", meshes: [0], children: [] },
+    meshes: [triangleMesh("Housing")],
+  };
+  const inspection = inspectImport(imported, "0".repeat(64));
+  const bytes = await exportGLB(sceneFor(imported, inspection, new Map()));
+
+  const manifest = buildManifest({ source: "model.step", output: "model.glb", bytes });
+  assert.deepEqual(Object.keys(manifest), ["source", "output", "bytes", "meshes", "materials", "textures"]);
+  assert.equal(manifest.source, "model.step");
+  assert.equal(manifest.output, "model.glb");
+  assert.equal(manifest.bytes, bytes.length);
+  assert.equal(manifest.meshes, 1);
+  assert.equal(manifest.materials, 1);
+  assert.equal(manifest.textures, 0);
+  assert.deepEqual(
+    buildManifest({ source: "model.step", output: "model.glb", bytes: new Uint8Array(bytes) }),
+    manifest,
+  );
+
+  assert.throws(() => buildManifest({ source: "a.step", output: "a.glb", bytes: Buffer.from("not a glb") }), /GLB/);
+  assert.throws(() => buildManifest({ source: "", output: "a.glb", bytes }), /source/);
+  assert.throws(() => buildManifest({ source: "a.step", output: "", bytes }), /output/);
+  assert.throws(() => buildManifest({ source: "a.step", output: "a.glb" }), /bytes/);
 });

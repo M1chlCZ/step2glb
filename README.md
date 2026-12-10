@@ -12,6 +12,8 @@ Convert STEP CAD files to GLB for the web. The output is deterministic.
 - Reads native GLB assemblies and re-exports them with the same metadata.
 - Converts many sources in one batch run with a JSON summary.
 - Applies build presets (`web`, `high`) with per-setting overrides.
+- Validates a mapping file before a build and reports every problem as JSON.
+- Writes an optional build manifest for one build or a whole batch.
 - Prints optional per-file progress to stderr.
 - Runs as a CLI or as a stdin worker.
 
@@ -62,6 +64,26 @@ A mapping file is a JSON array:
 
 `texture_path` is optional and relative to `--texture-dir`. See
 [Textures](#textures).
+
+Validate a mapping file without converting:
+
+```
+step2glb check mapping.json --textures textures
+```
+
+The command prints a JSON report:
+
+```json
+{"version":1,"operation":"check","valid":true,"errors":[],"warnings":[]}
+```
+
+`check` validates the field contract, duplicate occurrence IDs and every
+texture path. With `--textures`, it also verifies that each texture exists, is
+a PNG, JPEG or WebP image and fits the size limit. It never exports a GLB. The
+exit code is 0 for a valid mapping, 1 when the mapping has errors and 2 for a
+usage error. Without `--textures`, texture paths are listed in `warnings` as
+not verified. The command has no source file, so it cannot compare occurrence
+IDs with a source; use `inspect` for that list.
 
 Apply a preset and override one setting:
 
@@ -143,6 +165,42 @@ From the library, pass `textureDir` in the build options:
 
 ```js
 const output = await buildSource(source, mappings, { textureDir: "textures" });
+```
+
+## Build manifests
+
+`build` and `batch` accept `--manifest <file>`:
+
+```
+step2glb build model.step --out model.glb --manifest model.manifest.json
+```
+
+The file holds one entry per built GLB:
+
+| Field | Meaning |
+| --- | --- |
+| `source` | The source file that was converted. |
+| `output` | The written GLB file. |
+| `bytes` | The GLB size in bytes. |
+| `meshes` | The mesh count in the GLB. |
+| `materials` | The material count in the GLB. |
+| `textures` | The embedded texture count in the GLB. |
+
+For `batch`, the manifest is a JSON array in the same sorted order as the
+stdout summary. A failed source has no entry. Without `--manifest`, the stdout
+summary and the GLB contents are unchanged.
+
+The library exports the same summary as `buildManifest({ source, output, bytes })`.
+
+## Library
+
+`checkMapping(mapping, options)` returns `{ valid, errors, warnings }`. The
+options are `occurrenceIDs` (an array or a Set from an inspection),
+`textureDir`, and `allowUnverifiedOccurrences` for callers that have no
+source. Invalid mapping entries produce a report instead of a throw.
+
+```js
+const report = checkMapping(mappings, { occurrenceIDs: inspection.occurrences.map((item) => item.id) });
 ```
 
 ## Limits

@@ -17,7 +17,9 @@ import {
   LIMITS,
   PRESETS,
   assertManifestSize,
+  buildManifest,
   buildSource,
+  checkMapping,
   inspectSource,
   resolveBuildOptions,
 } from "./step2glb.mjs";
@@ -28,6 +30,7 @@ const usage = `Usage: step2glb <command> [options]
 
 Commands:
   inspect <input>                     Print the assembly manifest as JSON
+  check <mapping>                     Validate a mapping file without converting
   build <input> --out <output>        Write a GLB file
   batch <input...> --out-dir <dir>    Convert many files and directories
   worker                              Read one request as JSON on stdin
@@ -35,6 +38,8 @@ Commands:
 Options:
   --mapping <file>                    Mapping file for one build
   --mapping-dir <dir>                 Mapping files (<basename>.json) for batch
+  --manifest <file>                   Write a build manifest for build or batch
+  --textures <dir>                    Texture directory for check
   --texture-dir <dir>                 Directory for the texture paths in a mapping
   --recursive                         Walk directories in batch
   --preset <name>                     Build settings bundle: web or high
@@ -183,12 +188,42 @@ async function runInspect(input) {
   process.stdout.write(assertManifestSize(source.inspection));
 }
 
+function mappingCheckReport(input, textureDir) {
+  let mapping;
+  try {
+    mapping = JSON.parse(readFileSync(input, "utf8"));
+  } catch (error) {
+    const message = error instanceof SyntaxError
+      ? `invalid mapping JSON: ${input}`
+      : `cannot read mapping: ${input}`;
+    return { valid: false, errors: [message], warnings: [] };
+  }
+  return checkMapping(mapping, { textureDir, allowUnverifiedOccurrences: true });
+}
+
+async function runCheck(input, values) {
+  if (!input) throw new UsageError("check requires a mapping file");
+  if (values.textures !== undefined && !isDirectory(values.textures)) {
+    throw new UsageError(`--textures is not a directory: ${values.textures}`);
+  }
+  const report = mappingCheckReport(input, values.textures);
+  process.stdout.write(assertManifestSize({ version: 1, operation: "check", ...report }));
+  if (!report.valid) process.exitCode = 1;
+}
+
+function writeManifest(path, value) {
+  writeFileSync(path, assertManifestSize(value));
+}
+
 async function runBuild(input, values) {
   if (!input) throw new UsageError("build requires an input file");
   if (!values.out) throw new UsageError("build requires --out");
   const options = buildOptions(values);
   const report = values.progress ? (stage) => progressLine(1, 1, input, stage) : () => {};
   const { output, source } = await convertOne(input, values.out, values.mapping ?? null, options, report);
+  if (values.manifest !== undefined) {
+    writeManifest(values.manifest, buildManifest({ source: input, output: values.out, bytes: output }));
+  }
   process.stdout.write(assertManifestSize({
     version: 1,
     operation: "build",
@@ -255,6 +290,7 @@ async function runBatch(inputs, values) {
     throw new UsageError(`cannot create --out-dir: ${values["out-dir"]}`);
   }
   const results = [];
+  const manifests = [];
   let succeeded = 0;
   let failed = 0;
   for (const [index, source] of sources.entries()) {
@@ -266,8 +302,9 @@ async function runBatch(inputs, values) {
       ? (stage) => progressLine(index + 1, sources.length, source, stage)
       : () => {};
     try {
-      await convertOne(source, outputPath, mappingPath, options, report);
+      const { output } = await convertOne(source, outputPath, mappingPath, options, report);
       results.push({ source, out: outputPath, ok: true, error: null });
+      manifests.push(buildManifest({ source, output: outputPath, bytes: output }));
       succeeded += 1;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -276,6 +313,7 @@ async function runBatch(inputs, values) {
       failed += 1;
     }
   }
+  if (values.manifest !== undefined) writeManifest(values.manifest, manifests);
   process.stdout.write(`${JSON.stringify({
     version: 1,
     total: sources.length,
@@ -296,6 +334,8 @@ async function main() {
         "out-dir": { type: "string" },
         mapping: { type: "string" },
         "mapping-dir": { type: "string" },
+        manifest: { type: "string" },
+        textures: { type: "string" },
         "texture-dir": { type: "string" },
         recursive: { type: "boolean" },
         preset: { type: "string" },
@@ -328,6 +368,8 @@ async function main() {
       return runWorker();
     case "inspect":
       return runInspect(inputs[0]);
+    case "check":
+      return runCheck(inputs[0], values);
     case "build":
       return runBuild(inputs[0], values);
     case "batch":

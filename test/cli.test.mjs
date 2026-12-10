@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +18,11 @@ const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixtures/two-tetrahedra.step", import.meta.url));
 const fixtureHash = createHash("sha256").update(readFileSync(fixture)).digest("hex");
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
 
 function run(args, options = {}) {
   return spawnSync(process.execPath, [cli, ...args], { encoding: "utf8", timeout: 120_000, maxBuffer: 4 << 20, ...options });
@@ -347,4 +359,125 @@ test("progress lines go to stderr only", () => {
   const single = run(["build", fixture, "--out", join(directory, "single.glb"), "--progress"]);
   assert.equal(single.status, 0, single.stderr);
   assert.match(single.stderr, /^\[1\/1\] .+: inspecting$/m);
+});
+
+test("check validates a mapping file without converting", () => {
+  const directory = mkdtempSync(join(tmpdir(), "step2glb-"));
+  const textures = mkdtempSync(join(tmpdir(), "step2glb-textures-"));
+  writeFileSync(join(textures, "wood.png"), PNG);
+  const part = inspectFixture().occurrences.find((item) => item.node_kind === "part");
+  const mapping = join(directory, "mapping.json");
+  writeFileSync(mapping, JSON.stringify([
+    { occurrence_id: part.id, display_name: "Body", semantic_role: "body", texture_path: "wood.png" },
+  ]));
+
+  const result = run(["check", mapping, "--textures", textures]);
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.version, 1);
+  assert.equal(report.operation, "check");
+  assert.equal(report.valid, true);
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual(report.warnings, []);
+  assert.deepEqual(readdirSync(directory), ["mapping.json"]);
+});
+
+test("check rejects duplicate occurrence ids and missing textures with exit code 1", () => {
+  const directory = mkdtempSync(join(tmpdir(), "step2glb-"));
+  const textures = mkdtempSync(join(tmpdir(), "step2glb-textures-"));
+  const part = inspectFixture().occurrences.find((item) => item.node_kind === "part");
+
+  const duplicate = join(directory, "duplicate.json");
+  writeFileSync(duplicate, JSON.stringify([
+    { occurrence_id: part.id, semantic_role: "body" },
+    { occurrence_id: part.id, semantic_role: "lid" },
+  ]));
+  const duplicated = run(["check", duplicate]);
+  assert.equal(duplicated.status, 1, duplicated.stderr);
+  const duplicateReport = JSON.parse(duplicated.stdout);
+  assert.equal(duplicateReport.valid, false);
+  assert.match(duplicateReport.errors.join("\n"), /duplicate occurrence mapping/);
+
+  const textured = join(directory, "textured.json");
+  writeFileSync(textured, JSON.stringify([{ occurrence_id: part.id, texture_path: "missing.png" }]));
+  const missing = run(["check", textured, "--textures", textures]);
+  assert.equal(missing.status, 1, missing.stderr);
+  assert.match(JSON.parse(missing.stdout).errors.join("\n"), /texture not found: missing\.png/);
+
+  const unverified = run(["check", textured]);
+  assert.equal(unverified.status, 0, unverified.stderr);
+  const unverifiedReport = JSON.parse(unverified.stdout);
+  assert.equal(unverifiedReport.valid, true);
+  assert.match(unverifiedReport.warnings.join("\n"), /texture not verified/);
+
+  const broken = join(directory, "broken.json");
+  writeFileSync(broken, "{ not json");
+  const invalid = run(["check", broken]);
+  assert.equal(invalid.status, 1, invalid.stderr);
+  assert.equal(JSON.parse(invalid.stdout).valid, false);
+
+  assert.deepEqual(readdirSync(directory).sort(), ["broken.json", "duplicate.json", "textured.json"]);
+});
+
+test("check reports usage errors with exit code 2", () => {
+  const directory = mkdtempSync(join(tmpdir(), "step2glb-"));
+  const cases = [
+    { args: ["check"], message: /mapping file/ },
+    { args: ["check", fixture, "--textures", fixture], message: /--textures is not a directory/ },
+  ];
+  for (const item of cases) {
+    const result = run(item.args);
+    assert.equal(result.status, 2, `${item.args.join(" ")}: ${result.stderr}`);
+    assert.match(result.stderr, item.message);
+    assert.equal(result.stdout, "");
+  }
+});
+
+test("build --manifest writes the documented fields and keeps stdout unchanged", () => {
+  const directory = mkdtempSync(join(tmpdir(), "step2glb-"));
+  const out = join(directory, "model.glb");
+  const manifestPath = join(directory, "manifest.json");
+  const result = run(["build", fixture, "--out", out, "--manifest", manifestPath]);
+  assert.equal(result.status, 0, result.stderr);
+
+  const summary = JSON.parse(result.stdout);
+  assert.equal(summary.version, 1);
+  assert.equal(summary.operation, "build");
+  assert.equal(summary.output_path, out);
+  assert.equal(summary.output_sha256, sha256(readFileSync(out)));
+
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.deepEqual(Object.keys(manifest), ["source", "output", "bytes", "meshes", "materials", "textures"]);
+  assert.equal(manifest.source, fixture);
+  assert.equal(manifest.output, out);
+  assert.equal(manifest.bytes, readFileSync(out).length);
+  assert.equal(manifest.bytes, summary.byte_size);
+  assert.ok(manifest.meshes >= 1);
+  assert.ok(manifest.materials >= 1);
+  assert.equal(manifest.textures, 0);
+});
+
+test("batch --manifest writes one entry per converted source", () => {
+  const directory = mkdtempSync(join(tmpdir(), "step2glb-"));
+  const sources = join(directory, "sources");
+  mkdirSync(sources);
+  writeFileSync(join(sources, "alpha.step"), readFileSync(fixture));
+  writeFileSync(join(sources, "beta.step"), readFileSync(fixture));
+  const outDir = join(directory, "out");
+  const manifestPath = join(directory, "manifest.json");
+  const result = run(["batch", sources, "--out-dir", outDir, "--manifest", manifestPath]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).succeeded, 2);
+
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  assert.ok(Array.isArray(manifest));
+  assert.equal(manifest.length, 2);
+  assert.deepEqual(manifest.map((item) => item.source), [
+    join(sources, "alpha.step"),
+    join(sources, "beta.step"),
+  ]);
+  for (const item of manifest) {
+    assert.deepEqual(Object.keys(item), ["source", "output", "bytes", "meshes", "materials", "textures"]);
+    assert.equal(item.bytes, readFileSync(item.output).length);
+  }
 });

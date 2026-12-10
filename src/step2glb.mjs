@@ -293,6 +293,139 @@ export function normalizeMappings(mappings, occurrenceIDs) {
   return normalized;
 }
 
+const MAPPING_FIELDS = Object.freeze([
+  "occurrence_id", "display_name", "semantic_role", "material_field_key", "surface_finish", "texture_path",
+]);
+
+function occurrenceIDSet(value) {
+  if (value === undefined) return null;
+  if (value instanceof Set) return value;
+  if (!Array.isArray(value)) throw new TypeError("occurrenceIDs must be an array or Set");
+  return new Set(value);
+}
+
+function checkMappingEntry(mapping, index, context, errors, warnings) {
+  if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) {
+    errors.push(`mapping entry ${index + 1} must be an object`);
+    return;
+  }
+  for (const key of Object.keys(mapping)) {
+    if (!MAPPING_FIELDS.includes(key)) errors.push(`unknown mapping field: ${key}`);
+  }
+
+  const occurrenceID = mapping.occurrence_id;
+  if (typeof occurrenceID !== "string" || !occurrenceID) {
+    errors.push(`invalid occurrence id: ${index + 1}`);
+  } else if (context.ids !== null && !context.ids.has(occurrenceID)) {
+    errors.push(`unknown occurrence in mapping: ${occurrenceID}`);
+  } else if (context.seen.has(occurrenceID)) {
+    errors.push(`duplicate occurrence mapping: ${occurrenceID}`);
+  } else {
+    context.seen.add(occurrenceID);
+  }
+
+  const displayName = mapping.display_name;
+  if (displayName !== undefined && displayName !== null
+    && (typeof displayName !== "string" || !displayName.trim() || displayName.length > 200)) {
+    errors.push(`invalid display name: ${index + 1}`);
+  }
+
+  const role = mapping.semantic_role ?? "unassigned";
+  if (!ROLES.includes(role)) errors.push(`invalid semantic role: ${JSON.stringify(role)}`);
+
+  const materialKey = mapping.material_field_key ?? null;
+  if (materialKey !== null && (typeof materialKey !== "string" || !/^[a-z][a-z0-9_]{0,62}$/.test(materialKey))) {
+    errors.push(`invalid material field key: ${index + 1}`);
+  }
+
+  const surfaceFinish = mapping.surface_finish ?? "inherit";
+  if (!SURFACE_FINISHES.includes(surfaceFinish)) {
+    errors.push(`invalid surface finish: ${JSON.stringify(surfaceFinish)}`);
+  }
+
+  const texturePath = mapping.texture_path ?? null;
+  if (texturePath === null) return;
+  if (typeof texturePath !== "string" || !texturePath || texturePath.length > 256) {
+    errors.push(`invalid texture path: ${index + 1}`);
+    return;
+  }
+  if (isAbsolute(texturePath) || texturePath.includes("\\") || texturePath.split("/").includes("..")) {
+    errors.push(`texture path must stay inside the texture directory: ${texturePath}`);
+    return;
+  }
+  if (!/\.(png|jpe?g|webp)$/i.test(texturePath)) {
+    errors.push(`unsupported texture format: ${texturePath}`);
+    return;
+  }
+  if (context.textureDir === undefined) {
+    if (!context.unverified.has(texturePath)) {
+      context.unverified.add(texturePath);
+      warnings.push(`texture not verified: ${texturePath}; pass textureDir to check the file`);
+    }
+    return;
+  }
+  if (context.checked.has(texturePath)) return;
+  context.checked.add(texturePath);
+  try {
+    textureFile(context.textureDir, texturePath);
+  } catch (error) {
+    errors.push(`${texturePath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Validates mapping entries without building. Checks the field contract,
+ * occurrence IDs when `options.occurrenceIDs` is supplied, duplicates and,
+ * with `options.textureDir`, every texture path, file type and file size.
+ * Returns `{ valid, errors, warnings }` and never throws for invalid input.
+ * Pass `allowUnverifiedOccurrences` when no source inspection is available,
+ * as the CLI `check` command does.
+ */
+export function checkMapping(mapping, options = {}) {
+  options ??= {};
+  if (!Array.isArray(mapping)) return { valid: false, errors: ["mapping must be an array"], warnings: [] };
+  if (mapping.length > LIMITS.maxOccurrences) {
+    return { valid: false, errors: ["invalid mapping count"], warnings: [] };
+  }
+  const context = {
+    ids: occurrenceIDSet(options.occurrenceIDs),
+    seen: new Set(),
+    checked: new Set(),
+    unverified: new Set(),
+    textureDir: options.textureDir,
+  };
+  const errors = [];
+  const warnings = [];
+  mapping.forEach((entry, index) => checkMappingEntry(entry, index, context, errors, warnings));
+  if (context.ids === null && options.allowUnverifiedOccurrences !== true) {
+    warnings.push("occurrence ids are not verified; pass occurrenceIDs to compare them with a source");
+  }
+  return { valid: errors.length === 0, errors, warnings };
+}
+
+/**
+ * Summarizes a built GLB as `{ source, output, bytes, meshes, materials,
+ * textures }`. The byte counts and the inventory come from the GLB JSON
+ * chunk, so the manifest needs no second export.
+ */
+export function buildManifest({ source, output, bytes } = {}) {
+  if (typeof source !== "string" || !source.trim()) throw new Error("invalid source path for the manifest");
+  if (typeof output !== "string" || !output.trim()) throw new Error("invalid output path for the manifest");
+  if (!(bytes instanceof Uint8Array)) throw new Error("invalid output bytes for the manifest");
+  const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  assertGLB(buffer);
+  const jsonLength = buffer.readUInt32LE(12);
+  const json = JSON.parse(buffer.toString("utf8", 20, 20 + jsonLength));
+  return {
+    source,
+    output,
+    bytes: buffer.length,
+    meshes: json.meshes?.length ?? 0,
+    materials: json.materials?.length ?? 0,
+    textures: json.textures?.length ?? 0,
+  };
+}
+
 export function installFileReaderPolyfill() {
   if (globalThis.FileReader) return;
   globalThis.FileReader = class {
